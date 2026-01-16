@@ -1,0 +1,4 @@
+.env
+service_account.json
+drive_images.json
+__pycache__/
