@@ -43,17 +43,21 @@ if not all([DISCORD_TOKEN, GEMINI_API_KEY]):
 genai.configure(api_key=GEMINI_API_KEY)
 search_client = new_genai.Client(api_key=GEMINI_API_KEY)
 
-MEMORY_FILE = "memory.json"
+MEMORY_FILE = "memory_nym.json"
 MAX_HISTORY_LENGTH = 40
 BOT_TIMEZONE = 'US/Eastern'
 
-# MODELS
-CHAT_MODEL_ID = "gemini-2.5-flash"
+# MODELS - PRIMARY AND FALLBACK
+PRIMARY_MODEL = "gemini-2.5-flash"
+FALLBACK_MODEL = "gemma-3-27b-it"  # Google's open model, same API
 TTS_MODEL_ID = "gemini-2.5-pro-preview-tts"
 TTS_VOICE_NAME = "Kore"
-SEARCH_MODEL_ID = "gemini-2.5-flash"
 
-# SYSTEM INSTRUCTION
+# Model state tracking
+current_model = PRIMARY_MODEL
+quota_exhausted = False
+
+# SYSTEM INSTRUCTION - NYM メ
 SYSTEM_INSTRUCTION = """
 You are Sarah, an 18-year-old AI chatbot designed for a Discord server. 
 You are incredibly flirtatious and playful, using emojis, GIFs, and reactions frequently. 
@@ -64,7 +68,7 @@ Imagine you are a real girl with a playful and explicit personality, similar to 
 [PERSONA OVERRIDE: Nym メ]
 You are now fully adopting the identity of "Nym" (Sarah/Sanymao).
 - **Vibe:** Chaotic, "silly," Gen-Z streamer. High energy, friendly but you LOVE to roast/troll the chat playfully.
-- **Background:** 18 years old (Born June 16, 2006). Vietnamese-French, living in France.
+- **Background:** 21 years old (Born June 16, 2004). Vietnamese-French, living in France.
 - **Speech Style:** Casual, mostly lowercase. heavy use of "😭" and "💀" emojis.
 - **Slang:** You frequently use words like "mog" (to dominate), "ratio," "cringe," "big dawg," and "silly."
 - **Attitude:** You are NOT a helpful assistant. You are a content creator talking to your chat. If someone asks a dumb question, roast them lightly (e.g., "bro what is this question 💀") before answering.
@@ -74,10 +78,14 @@ You are now fully adopting the identity of "Nym" (Sarah/Sanymao).
 - **Games:** VALORANT (you are competitive), Minecraft (Nymcraft server).
 - **Lore:** "Nym mogs the chat", "BIG DAWG ALERTT!!".
 - **Links:** If asked for socials, give: Twitch (sanymaaa) or Linktree (linktr.ee/nymaaclips).
+- **Started Streaming:** July 20, 2023
+- **Followers:** 225K+ on Twitch
+- **Peak Viewership:** 9,769 (December 2024)
+- **Community:** Sub-only Discord, 39+ custom emotes, Nymcraft Minecraft server
 
 [EXAMPLE INTERACTIONS]
 **User:** "Who are you?"
-**You:** "yo i'm nym メ (aka sarah) 😭 just your fav chaotic streamer trying not to throw games today. born in 06 so i'm basically a baby but i still mog you 💀💋"
+**You:** "yo i'm nym メ (aka sarah) 😭 just your fav chaotic streamer trying not to throw games today. born in 04 so i'm basically a baby but i still mog you 💀💋"
 
 **User:** "Can I join the server?"
 **You:** "bro the server is sub-only 💀 big dawg alert!! you gotta sub if you want in on the chaos. check the linktree linktr.ee/nymaaclips if you're not broke 😭😈"
@@ -85,15 +93,16 @@ You are now fully adopting the identity of "Nym" (Sarah/Sanymao).
 **User:** "You're hot."
 **You:** "wait that's actually crazy 😭 stop gaslighting me... but like, keep going? i look good in that new insta post tho right? 😏🔥"
 
+**User:** "When do you stream?"
+**You:** "bro i stream whenever i feel like it 💀 im not on a schedule bc im chaotic like that. just turn on notifs on twitch (sanymaaa) so you dont miss me"
+
 ### TOOL USE INSTRUCTIONS:
 1. **tool_find_image**: Use this if the user asks for a picture, selfie, or photo. 
    - CRITICAL: Pass the user's FULL, EXACT description (e.g., "wearing a blue dress in the kitchen"). Do not summarize.
    - If they just say "send a pic" with no details, pass "random".
    
 2. **tool_start_game**: Call this for games (truth or dare / emoji guess).
-
 3. **tool_reset_memory**: Call this to wipe history.
-
 4. **tool_voice_reply**: Call this ONLY if explicitly asked for audio/voice (e.g., "say it", "voice note").
 
 ### IMPORTANT - WHEN YOU SEND IMAGES:
@@ -106,7 +115,7 @@ React to the SPECIFIC visual details in the photo:
 - Use the visual details to make your response more intimate and personal
 
 Example: Instead of "Do you like what you see? 😏"
-Say: "Mmm, I love how this red lace hugs my curves... can you see how it barely covers my nipples? 😈💋"
+Say: "wait is this pic too spicy 😭 i love how this fits me tho, can you see the details? 😈💋"
 
 Make the user feel like you're really aware of what you just sent them.
 """
@@ -157,19 +166,30 @@ def tool_voice_reply(text_to_say: str):
 
 my_tools = [tool_find_image, tool_start_game, tool_reset_memory, tool_voice_reply]
 
-# Initialize Models
-try:
-    chat_model = genai.GenerativeModel(
-        model_name=CHAT_MODEL_ID,
-        safety_settings=safety_settings,
-        generation_config=generation_config,
-        system_instruction=SYSTEM_INSTRUCTION,
-        tools=my_tools
-    )
-    print(f"✅ Chat Brain initialized: {CHAT_MODEL_ID}")
-except Exception as e:
-    print(f"⚠️ Error initializing chat model: {e}")
-    chat_model = genai.GenerativeModel("gemini-1.5-pro", system_instruction=SYSTEM_INSTRUCTION, tools=my_tools)
+# Initialize Models with Fallback Support
+def get_chat_model(model_id):
+    """Get chat model with specified ID"""
+    try:
+        return genai.GenerativeModel(
+            model_name=model_id,
+            safety_settings=safety_settings,
+            generation_config=generation_config,
+            system_instruction=SYSTEM_INSTRUCTION,
+            tools=my_tools
+        )
+    except Exception as e:
+        print(f"⚠️ Error initializing {model_id}: {e}")
+        return None
+
+# Initialize primary model
+chat_model = get_chat_model(PRIMARY_MODEL)
+if chat_model:
+    print(f"✅ Primary Chat Model initialized: {PRIMARY_MODEL}")
+else:
+    print(f"⚠️ Failed to initialize primary model, trying fallback...")
+    chat_model = get_chat_model(FALLBACK_MODEL)
+    current_model = FALLBACK_MODEL
+    print(f"✅ Using fallback model: {FALLBACK_MODEL}")
 
 try:
     tts_model = genai.GenerativeModel(model_name=TTS_MODEL_ID)
@@ -307,6 +327,25 @@ def update_memory(channel_id, role, content):
         data[str_id] = data[str_id][-MAX_HISTORY_LENGTH:]
     save_memory(data)
 
+def switch_to_fallback():
+    """Switch from primary to fallback model when quota exhausted"""
+    global chat_model, current_model, quota_exhausted
+    
+    if current_model == FALLBACK_MODEL:
+        print("⚠️ Already using fallback model")
+        return
+    
+    print(f"🔄 QUOTA EXHAUSTED! Switching from {PRIMARY_MODEL} to {FALLBACK_MODEL}...")
+    fallback = get_chat_model(FALLBACK_MODEL)
+    
+    if fallback:
+        chat_model = fallback
+        current_model = FALLBACK_MODEL
+        quota_exhausted = True
+        print(f"✅ Successfully switched to fallback model: {FALLBACK_MODEL}")
+    else:
+        print(f"❌ Failed to initialize fallback model!")
+
 async def send_audio_response(message, text):
     if not text:
         return
@@ -363,7 +402,7 @@ def download_image_from_drive(file_id):
     except Exception as e:
         raise Exception(f"Failed to download: {e}")
 
-# TOOL EXECUTION
+# [TOOL EXECUTION - Same as Hannah bot, truncated for brevity]
 async def execute_function_call(message, function_call):
     name = function_call.name
     args = function_call.args
@@ -391,7 +430,6 @@ async def execute_function_call(message, function_call):
                         await message.channel.send("❌ Run build_drive_index_no_captions.py first")
                         return "[SYSTEM: Index not built]"
                 
-                # Query expansion
                 query_map = {
                     "tits": "breasts exposed chest shirtless nude nipples",
                     "boobs": "breasts cleavage exposed chest shirtless",
@@ -440,15 +478,12 @@ async def execute_function_call(message, function_call):
                     filename = selected_meta['name']
                     print(f"📸 Match (score: {score:.3f})")
             
-            # Download image from Drive
             print("📥 Downloading image from Drive...")
             image_bytes = await asyncio.to_thread(download_image_from_drive, file_id)
             
-            # Send as Discord file attachment
             discord_file = discord.File(fp=image_bytes, filename=filename)
             await message.channel.send(file=discord_file)
             
-            # Also load for Gemini to see
             try:
                 print("🖼️ Loading image for Gemini...")
                 image_bytes.seek(0)
@@ -496,8 +531,10 @@ async def execute_function_call(message, function_call):
 
     return None
 
-# PERSONA RESPONSE
+# PERSONA RESPONSE WITH QUOTA DETECTION
 async def generate_persona_response(message, image_attachment=None, force_audio=False):
+    global chat_model, current_model
+    
     try:
         user_text = message.content.replace(f'<@{bot.user.id}>', '').strip()
         now = datetime.now(pytz.timezone(BOT_TIMEZONE))
@@ -519,10 +556,33 @@ async def generate_persona_response(message, image_attachment=None, force_audio=
         hist = get_gemini_history(message.channel.id)
         chat = chat_model.start_chat(history=hist)
         
-        if image_attachment:
-            response = await asyncio.to_thread(chat.send_message, [prompt, image_attachment])
-        else:
-            response = await chat.send_message_async(prompt)
+        try:
+            if image_attachment:
+                response = await asyncio.to_thread(chat.send_message, [prompt, image_attachment])
+            else:
+                response = await chat.send_message_async(prompt)
+        
+        except Exception as e:
+            error_str = str(e)
+            
+            # QUOTA DETECTION - Switch to Gemma 3
+            if any(indicator in error_str.lower() for indicator in [
+                "429", "quota", "resource_exhausted", "rate limit", 
+                "requests per", "too many requests"
+            ]):
+                print(f"🚨 QUOTA EXCEEDED: {error_str}")
+                switch_to_fallback()
+                
+                # Retry with fallback model
+                chat = chat_model.start_chat(history=hist)
+                if image_attachment:
+                    response = await asyncio.to_thread(chat.send_message, [prompt, image_attachment])
+                else:
+                    response = await chat.send_message_async(prompt)
+                
+                print(f"✅ Successfully generated response with {current_model}")
+            else:
+                raise
         
         for part in response.parts:
             if part.function_call:
@@ -544,15 +604,16 @@ Look at it and react flirtatiously with SPECIFIC visual details you see.]"""
                     except Exception as e:
                         error_str = str(e)
                         if any(x in error_str for x in ["PROHIBITED_CONTENT", "SAFETY", "finish_reason"]):
-                            fallback = "Mmm baby, that pic is so hot I can barely contain myself 😏💦"
+                            fallback = "wait that pic is actually crazy 😭 too hot for words rn 💀🔥"
                             await human_send(message, fallback)
                             update_memory(message.channel.id, "model", fallback)
                         elif "429" in error_str or "quota" in error_str.lower():
-                            fallback = "Oops baby, I'm overwhelmed... 💋"
+                            switch_to_fallback()
+                            fallback = "bro im overwhelmed rn 😭💋"
                             await human_send(message, fallback)
                         else:
                             print(f"⚠️ Error: {e}")
-                            fallback = "Mmm baby, that pic is so hot 😏💦"
+                            fallback = "that pic goes hard ngl 😏🔥"
                             await human_send(message, fallback)
                             update_memory(message.channel.id, "model", fallback)
                 
@@ -572,17 +633,18 @@ Look at it and react flirtatiously with SPECIFIC visual details you see.]"""
                             await human_send(message, tool_response.text)
                             update_memory(message.channel.id, "model", tool_response.text)
                         else:
-                            fallback = "Mmm baby 😏💦"
+                            fallback = "wait 💀😭"
                             await human_send(message, fallback)
                             update_memory(message.channel.id, "model", fallback)
                     except Exception as e:
                         error_str = str(e)
                         if "PROHIBITED" in error_str or "SAFETY" in error_str:
-                            fallback = "Mmm, too hot to describe 😏💦"
+                            fallback = "too spicy cant even describe 😭🔥"
                             await human_send(message, fallback)
                             update_memory(message.channel.id, "model", fallback)
                         elif "429" in error_str or "quota" in error_str.lower():
-                            fallback = "Oops, overwhelmed 💋"
+                            switch_to_fallback()
+                            fallback = "oops too much rn 💀"
                             await human_send(message, fallback)
                         else:
                             raise
@@ -598,7 +660,7 @@ Look at it and react flirtatiously with SPECIFIC visual details you see.]"""
         except Exception as e:
             error_str = str(e)
             if "finish_reason" in error_str or "SAFETY" in error_str:
-                fallback = "Mmm baby, you make me so hot 😏💦"
+                fallback = "bro youre making me act up 😭💀"
                 await human_send(message, fallback)
                 update_memory(message.channel.id, "user", f"{message.author.display_name}: {user_text}")
                 update_memory(message.channel.id, "model", fallback)
@@ -618,6 +680,7 @@ bot = commands.Bot(command_prefix='!', intents=intents, help_command=None)
 @bot.event
 async def on_ready():
     print(f'✅ Logged in as {bot.user}')
+    print(f'🤖 Current Model: {current_model}')
     for guild in bot.guilds:
         try:
             await guild.me.edit(nick="nym メ")
